@@ -1,14 +1,23 @@
 import streamlit as st
 import pandas as pd
 import re
-import math
 import html
-from collections import Counter, defaultdict
 from datetime import datetime
+from collections import Counter
+
+# Optional ML dependency (included in requirements.txt)
+try:
+    from sklearn.feature_extraction.text import CountVectorizer
+    from sklearn.naive_bayes import MultinomialNB
+    SKLEARN_AVAILABLE = True
+except Exception:
+    SKLEARN_AVAILABLE = False
 
 # ============================================================
 # SOCIAL SANDBOX AI - OFFLINE HYBRID ENGINE
-# No Gemini, OpenAI, external AI API, or network inference.
+# No Gemini / OpenAI / external AI API.
+# Hybrid = expanded linguistic signals + local Naive Bayes ML
+#           + intent detection + context-aware response rules.
 # ============================================================
 
 st.set_page_config(
@@ -20,10 +29,6 @@ st.set_page_config(
 
 NAVY = "#00246B"
 ICE = "#CADCFC"
-WHITE = "#FFFFFF"
-DARK = "#00143D"
-
-# ------------------------- DESIGN ---------------------------
 
 st.markdown("""
 <style>
@@ -69,32 +74,18 @@ div[data-testid="stChatMessage"] {background:rgba(255,255,255,.08);border:1px so
 </style>
 """, unsafe_allow_html=True)
 
-
 # ---------------------- SESSION STATE -----------------------
-
 DEFAULTS = {
-    "records": [],
-    "analysis_count": 0,
-    "verified_count": 0,
-    "reflection_count": 0,
-    "scenario_done": 0,
-    "chat_history": [],
-    "chat_memory": [],
-    "sim_messages": [],
-    "sim_topic": "",
-    "sim_started": False,
-    "sim_finished": False,
-    "sim_report": None,
-    "sim_turns": 0,
-    "last_analysis": None,
-    "last_feedback": None
+    "records": [], "analysis_count": 0, "verified_count": 0,
+    "reflection_count": 0, "scenario_done": 0,
+    "chat_history": [], "chat_memory": [],
+    "sim_messages": [], "sim_topic": "", "sim_started": False,
+    "sim_finished": False, "sim_report": None, "sim_turns": 0,
+    "last_analysis": None
 }
 for key, value in DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = value
-
-
-# ---------------------- UI HELPERS --------------------------
 
 def card(title, content):
     safe_title = html.escape(str(title))
@@ -104,48 +95,42 @@ def card(title, content):
         unsafe_allow_html=True
     )
 
-
-def save_record(content, score, activity):
+def save_record(content, score="", activity=""):
     st.session_state.records.append({
         "Thời gian": datetime.now().strftime("%d/%m/%Y %H:%M"),
-        "Nội dung": str(content)[:180],
+        "Nội dung": str(content)[:220],
         "Điểm dấu hiệu": score,
         "Hoạt động": activity
     })
 
+def normalize(text):
+    return re.sub(r"\s+", " ", str(text).lower()).strip()
 
 # ============================================================
-# 1. OFFLINE NLP + LIGHTWEIGHT MACHINE LEARNING
+# 1. LOCAL MACHINE LEARNING: SMALL, TRANSPARENT TRAINING SET
 # ============================================================
-
-def tokenize(text):
-    """Vietnamese-friendly basic tokenizer; keeps words and numbers."""
-    return re.findall(r"[a-zA-ZÀ-ỹ0-9_]+", str(text).lower())
-
-
-# Small built-in training corpus. This is a starter dataset, not a
-# scientifically validated or comprehensive Vietnamese language model.
-TRAINING_DATA = {
+INTENT_DATA = {
     "greeting": [
         "xin chào", "chào bạn", "hello", "hi", "bạn ơi", "chào AI",
-        "có ai ở đây không", "xin chào chatbot"
+        "có ai ở đây không", "xin chào chatbot", "alo"
     ],
     "verify": [
         "làm sao kiểm chứng thông tin", "cách xác minh tin trên mạng",
         "kiểm tra thông tin như thế nào", "làm sao biết bài viết đúng",
         "cần kiểm tra nguồn và bằng chứng", "đối chiếu thông tin ở đâu",
-        "cách nhận biết thông tin đáng tin cậy"
+        "cách nhận biết thông tin đáng tin cậy", "các bước kiểm chứng tin tức"
     ],
     "source": [
         "nguồn tin là gì", "làm sao biết nguồn đáng tin", "ai là tác giả",
         "kiểm tra trang đăng bài", "nguồn chính thức ở đâu",
-        "bài viết không ghi nguồn", "tác giả của thông tin là ai"
+        "bài viết không ghi nguồn", "tác giả của thông tin là ai",
+        "làm thế nào tìm bài đăng gốc"
     ],
     "misinformation": [
         "tin giả là gì", "thông tin sai lệch là gì", "deepfake là gì",
         "dấu hiệu của tin giả", "nhận diện tin sai sự thật",
         "bài đăng gây sốc có phải tin giả không",
-        "thông tin chưa được xác minh"
+        "thông tin chưa được xác minh", "tin sai lệch trên mạng"
     ],
     "sharing": [
         "có nên chia sẻ bài viết này không", "có nên đăng lại không",
@@ -180,178 +165,320 @@ TRAINING_DATA = {
 
 INTENT_RESPONSES = {
     "greeting": [
-        "Chào em! Mình là Social Sandbox AI, chatbot nội bộ hỗ trợ học sinh rèn luyện năng lực xác thực thông tin số. Em muốn tìm hiểu điều gì?",
+        "Chào em! Mình là Social Sandbox AI, chatbot nội bộ hỗ trợ rèn luyện năng lực xác thực thông tin số. Em muốn tìm hiểu điều gì?",
         "Xin chào! Em có thể hỏi mình về tin giả, nguồn tin, kiểm chứng và an toàn thông tin."
     ],
     "verify": [
-        "Em có thể áp dụng quy trình 5 bước: (1) xác định nguồn đăng, (2) kiểm tra tác giả hoặc đơn vị chịu trách nhiệm, (3) tìm bằng chứng gốc, (4) đối chiếu với nguồn độc lập, (5) đánh giá lại trước khi chia sẻ. Em đang muốn kiểm chứng loại thông tin nào?",
+        "Em có thể áp dụng quy trình 5 bước: (1) xác định nguồn đăng, (2) kiểm tra tác giả hoặc đơn vị chịu trách nhiệm, (3) tìm bằng chứng gốc, (4) đối chiếu nguồn độc lập, (5) đánh giá lại trước khi chia sẻ. Em đang muốn kiểm chứng loại thông tin nào?",
         "Đừng chỉ dựa vào tiêu đề hoặc lượt chia sẻ. Hãy tìm bài đăng gốc, thời điểm đăng, bằng chứng và ít nhất một nguồn độc lập để đối chiếu."
     ],
     "source": [
-        "Một nguồn đáng tin thường công khai đơn vị chịu trách nhiệm, tác giả, thời điểm đăng và bằng chứng. Em cũng nên kiểm tra xem nguồn đó có liên quan trực tiếp đến sự việc hay chỉ đang thuật lại lời người khác.",
-        "Hãy truy ngược về nguồn đầu tiên thay vì chỉ đọc các bài đăng chia sẻ lại. Nếu không tìm thấy nguồn gốc, hãy ghi nhận rằng thông tin vẫn chưa được xác minh."
+        "Một nguồn đáng tin thường công khai đơn vị chịu trách nhiệm, tác giả, thời điểm đăng và bằng chứng. Hãy truy ngược về nguồn đầu tiên thay vì chỉ đọc bài chia sẻ lại.",
+        "Nếu không tìm thấy nguồn gốc, hãy ghi nhận rằng thông tin vẫn chưa được xác minh. Kiểm tra tên miền, trang giới thiệu, tác giả và đường dẫn đến tài liệu gốc."
     ],
     "misinformation": [
-        "Thông tin sai lệch là nội dung không chính xác hoặc gây hiểu lầm. Một số dấu hiệu cần chú ý gồm tiêu đề giật gân, nguồn mơ hồ, thiếu bằng chứng, hình ảnh thiếu bối cảnh và lời thúc giục chia sẻ. Tuy nhiên, chỉ có dấu hiệu nghi vấn chưa đủ để kết luận một bài viết là tin giả.",
+        "Thông tin sai lệch là nội dung không chính xác hoặc gây hiểu lầm. Dấu hiệu cần chú ý gồm tiêu đề giật gân, nguồn mơ hồ, thiếu bằng chứng, hình ảnh thiếu bối cảnh và lời thúc giục chia sẻ. Dấu hiệu nghi vấn chưa đủ để kết luận bài viết là tin giả.",
         "Tin giả có thể bắt chước cách trình bày của tin thật. Vì vậy, cần xem xét nguồn gốc và bằng chứng thay vì chỉ đánh giá qua cách viết."
     ],
     "sharing": [
-        "Trước khi chia sẻ, em nên kiểm tra nguồn, ngày đăng, bằng chứng và đối chiếu với nguồn độc lập. Nếu chưa đủ căn cứ, lựa chọn an toàn là chưa chia sẻ và không biến suy đoán thành sự thật.",
-        "Em có thể tạm dừng, tìm nguồn gốc và kiểm tra bối cảnh. Việc một bài đăng được nhiều người chia sẻ không tự chứng minh nội dung đó chính xác."
+        "Trước khi chia sẻ, em nên kiểm tra nguồn, ngày đăng, bằng chứng và đối chiếu với nguồn độc lập. Nếu chưa đủ căn cứ, lựa chọn an toàn là chưa chia sẻ.",
+        "Số lượt tương tác không tự chứng minh nội dung chính xác. Em hãy tạm dừng, tìm nguồn gốc và kiểm tra bối cảnh."
     ],
     "privacy": [
-        "Không cung cấp mật khẩu, mã OTP, thông tin đăng nhập, địa chỉ nhà hoặc dữ liệu riêng tư cho người lạ hay trong một cuộc trò chuyện mô phỏng. Nếu ai đó yêu cầu những thông tin này, hãy dừng trao đổi và báo cho người lớn đáng tin cậy.",
+        "Không cung cấp mật khẩu, mã OTP, thông tin đăng nhập, địa chỉ nhà hoặc dữ liệu riêng tư cho người lạ. Nếu ai đó yêu cầu những thông tin này, hãy dừng trao đổi và báo cho người lớn đáng tin cậy.",
         "Chatbot này không cần thông tin cá nhân để hỗ trợ em. Hãy chỉ nhập nội dung giả lập hoặc câu hỏi học tập."
     ],
     "emotion": [
-        "Khi một bài đăng làm em lo lắng hoặc tức giận, em có thể tạm dừng trước khi phản hồi. Cảm xúc mạnh đôi khi khiến chúng ta đánh giá thông tin vội vàng. Hãy quay lại kiểm tra nguồn và bằng chứng khi bình tĩnh hơn.",
+        "Khi một bài đăng làm em lo lắng hoặc tức giận, em có thể tạm dừng trước khi phản hồi. Cảm xúc mạnh đôi khi khiến chúng ta đánh giá thông tin vội vàng. Hãy quay lại kiểm tra nguồn và bằng chứng.",
         "Em không cần quyết định ngay. Hãy phân biệt điều bài viết khẳng định với điều đã có bằng chứng xác nhận."
     ],
     "school": [
-        "Với thông báo liên quan đến trường học, hãy tìm kênh thông tin chính thức của nhà trường hoặc hỏi giáo viên phụ trách. Đừng chỉ dựa vào ảnh chụp màn hình hoặc tin nhắn được chuyển tiếp.",
-        "Em nên kiểm tra thông báo trên kênh chính thức của trường và xác nhận thời gian, người ban hành, nội dung. Không tự suy luận từ một tin nhắn chưa rõ nguồn."
+        "Với thông báo liên quan đến trường học, hãy tìm kênh thông tin chính thức của nhà trường hoặc hỏi giáo viên phụ trách. Đừng chỉ dựa vào ảnh chụp màn hình hoặc tin nhắn chuyển tiếp.",
+        "Kiểm tra người ban hành, ngày đăng, nội dung và kênh công bố. Không tự suy luận từ một tin nhắn chưa rõ nguồn."
     ],
     "thanks": [
         "Không có gì! Hãy tiếp tục đặt câu hỏi và kiểm tra bằng chứng trước khi tin hoặc chia sẻ nhé.",
         "Rất vui vì phần giải thích hữu ích. Tư duy phản biện bắt đầu từ việc biết đặt câu hỏi."
     ],
     "about": [
-        "Mình là chatbot nội bộ của Social Sandbox AI. Mình dùng bộ dữ liệu mẫu, bộ phân loại ý định NLP, bộ quy tắc an toàn và bộ nhớ hội thoại trong phiên. Mình không kết nối Gemini, ChatGPT hay dịch vụ AI bên ngoài.",
-        "Mình được thiết kế để hỗ trợ học sinh học về xác thực thông tin số. Mình không truy cập Internet và không tự xác minh sự kiện ngoài đời thực."
+        "Mình là chatbot nội bộ của Social Sandbox AI. Mình dùng bộ dữ liệu mẫu, bộ phân loại ý định Machine Learning, bộ quy tắc an toàn và bộ nhớ hội thoại trong phiên. Mình không kết nối Gemini, ChatGPT hay dịch vụ AI bên ngoài.",
+        "Mình hỗ trợ học sinh học về xác thực thông tin số. Mình không truy cập Internet và không tự xác minh sự kiện ngoài đời thực."
     ]
 }
 
-# Training the built-in Multinomial Naive Bayes classifier.
-VOCAB = set()
-WORD_COUNTS = defaultdict(Counter)
-CLASS_COUNTS = Counter()
-TOTAL_WORDS = Counter()
+def train_intent_model():
+    texts, labels = [], []
+    for label, examples in INTENT_DATA.items():
+        texts.extend(examples)
+        labels.extend([label] * len(examples))
+    if not SKLEARN_AVAILABLE:
+        return None, None
+    vectorizer = CountVectorizer(ngram_range=(1, 2), token_pattern=r"(?u)\b\w+\b")
+    matrix = vectorizer.fit_transform(texts)
+    model = MultinomialNB(alpha=0.35)
+    model.fit(matrix, labels)
+    return vectorizer, model
 
-for intent, examples in TRAINING_DATA.items():
-    for example in examples:
-        tokens = tokenize(example)
-        CLASS_COUNTS[intent] += 1
-        for token in tokens:
-            VOCAB.add(token)
-            WORD_COUNTS[intent][token] += 1
-            TOTAL_WORDS[intent] += 1
-
+VECTORIZER, INTENT_MODEL = train_intent_model()
 
 def classify_intent(text):
-    tokens = tokenize(text)
-    if not tokens:
+    if INTENT_MODEL is None:
         return "fallback", 0.0
-
-    total_examples = sum(CLASS_COUNTS.values())
-    scores = {}
-    vocab_size = max(len(VOCAB), 1)
-
-    for intent, count in CLASS_COUNTS.items():
-        score = math.log((count + 1) / (total_examples + len(CLASS_COUNTS)))
-        denominator = TOTAL_WORDS[intent] + vocab_size
-        for token in tokens:
-            score += math.log((WORD_COUNTS[intent][token] + 1) / denominator)
-        scores[intent] = score
-
-    ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
-    best_intent, best_score = ranked[0]
-    # A margin check reduces confident-looking guesses for unrelated text.
-    if len(ranked) > 1:
-        margin = best_score - ranked[1][1]
-    else:
-        margin = 0
-    confidence = 1 / (1 + math.exp(-max(min(margin, 20), -20)))
-    if confidence < 0.53:
+    probabilities = INTENT_MODEL.predict_proba(VECTORIZER.transform([text]))[0]
+    best_index = probabilities.argmax()
+    confidence = float(probabilities[best_index])
+    if confidence < 0.24:
         return "fallback", confidence
-    return best_intent, confidence
+    return str(INTENT_MODEL.classes_[best_index]), confidence
 
+# ============================================================
+# 2. EXPANDED SIGNAL LIBRARY + HYBRID CONTENT ANALYSIS
+# ============================================================
+SIGNAL_GROUPS = {
+    "Ngôn ngữ giật gân": [
+        "sốc", "kinh hoàng", "chấn động", "không thể tin", "bí mật động trời",
+        "gây choáng", "rúng động", "cực sốc", "sự thật kinh hoàng",
+        "tin nóng", "động trời", "không ai ngờ", "cú lừa thế kỷ",
+        "sự thật bị che giấu", "hé lộ bí mật"
+    ],
+    "Thúc giục hành động hoặc chia sẻ": [
+        "chia sẻ ngay", "share ngay", "gửi cho mọi người", "đừng bỏ lỡ",
+        "nhanh tay", "đăng ký ngay", "làm ngay", "hành động ngay",
+        "chuyển tiếp ngay", "gửi ngay cho bạn bè", "phải xem ngay",
+        "trước khi quá muộn", "cơ hội cuối cùng", "chỉ hôm nay"
+    ],
+    "Nguồn tin mơ hồ": [
+        "nghe nói", "người ta bảo", "theo nguồn tin", "có người nói",
+        "một người quen", "nguồn nội bộ", "tin hành lang", "được tiết lộ",
+        "theo thông tin lan truyền", "nhiều người cho biết",
+        "một tài khoản chia sẻ", "không tiện tiết lộ nguồn"
+    ],
+    "Khẳng định tuyệt đối hoặc thiếu điều kiện": [
+        "100% đúng", "chắc chắn", "không bao giờ sai", "tất cả đều",
+        "ai cũng biết", "luôn luôn đúng", "đảm bảo tuyệt đối",
+        "không cần kiểm chứng", "chính xác tuyệt đối", "không thể sai",
+        "hoàn toàn chắc chắn", "sự thật duy nhất"
+    ],
+    "Tạo áp lực và sợ hãi": [
+        "nguy hiểm", "khẩn cấp", "cảnh báo ngay", "nếu không sẽ",
+        "bạn sẽ phải hối hận", "đe dọa", "rất đáng sợ",
+        "mọi người đang gặp nguy", "không làm sẽ mất",
+        "sắp quá muộn", "hãy coi chừng", "cực kỳ nguy hiểm"
+    ],
+    "Hứa hẹn lợi ích bất thường": [
+        "nhận quà miễn phí", "trúng thưởng", "kiếm tiền dễ dàng",
+        "thu nhập khủng", "lợi nhuận chắc chắn", "không cần làm vẫn có tiền",
+        "quà tặng giá trị", "nhận tiền ngay", "trúng giải lớn",
+        "cam kết sinh lời", "ưu đãi độc quyền", "miễn phí 100%"
+    ],
+    "Yêu cầu dữ liệu cá nhân hoặc tài khoản": [
+        "mã otp", "mật khẩu", "số căn cước", "cccd",
+        "thông tin ngân hàng", "số tài khoản", "mã xác thực",
+        "đăng nhập để nhận", "gửi ảnh giấy tờ", "địa chỉ nhà",
+        "số điện thoại cá nhân", "tài khoản ngân hàng"
+    ],
+    "Thiếu bằng chứng hoặc tài liệu gốc": [
+        "không có bằng chứng", "chưa có nguồn", "không dẫn nguồn",
+        "không kèm tài liệu", "ảnh chụp màn hình", "không rõ tác giả",
+        "không ghi ngày đăng", "không có đường dẫn gốc",
+        "chưa được xác nhận", "chưa kiểm chứng", "không công bố tài liệu"
+    ],
+    "Mạo danh hoặc tạo vẻ chính thức": [
+        "tài khoản chính thức" ,"đại diện chính thức", "ban tổ chức thông báo",
+        "theo chỉ đạo", "cơ quan xác nhận", "nhà trường yêu cầu",
+        "thông báo nội bộ", "được xác nhận bởi", "đơn vị bảo trợ"
+    ],
+    "Kích động cảm xúc hoặc chia rẽ": [
+        "đừng im lặng", "hãy phẫn nộ", "tẩy chay ngay",
+        "không thể tha thứ", "mọi người phải lên án",
+        "họ đang che giấu", "đừng tin bất kỳ ai",
+        "ai không chia sẻ là", "chúng ta chống lại"
+    ],
+    "Dấu hiệu nội dung thiếu bối cảnh": [
+        "ảnh này chứng minh", "video này chứng minh",
+        "không rõ thời gian", "không rõ địa điểm",
+        "hình ảnh được chia sẻ lại", "video cắt ghép",
+        "không có bối cảnh", "không rõ nguồn gốc hình ảnh"
+    ]
+}
+
+RISK_EXAMPLES = [
+    "chia sẻ ngay tin nóng này trước khi quá muộn",
+    "nhập mã otp để nhận quà miễn phí",
+    "nghe nói nhà trường đã thông báo nhưng không có nguồn",
+    "đảm bảo trúng thưởng chỉ cần đăng ký ngay",
+    "bí mật động trời mọi người phải xem ngay",
+    "không cần kiểm chứng đây là sự thật tuyệt đối",
+    "gửi thông tin ngân hàng để nhận tiền",
+    "ảnh chụp màn hình không ghi tác giả và ngày đăng",
+    "cơ hội cuối cùng nhận quà giá trị miễn phí",
+    "nếu không chuyển tiếp bạn sẽ phải hối hận",
+    "một tài khoản ẩn danh nói rằng thông tin này chắc chắn đúng"
+]
+SAFE_EXAMPLES = [
+    "thông báo được đăng trên website chính thức có ngày tháng và người phụ trách",
+    "bài viết dẫn liên kết đến báo cáo gốc và nêu rõ tác giả",
+    "tôi chưa biết thông tin đúng hay sai nên đang tìm nguồn",
+    "hãy đối chiếu thông tin với tài liệu từ cơ quan có trách nhiệm",
+    "bài viết nêu rõ điều kiện và nguồn dữ liệu để người đọc kiểm tra",
+    "đây là ý kiến cá nhân và không phải kết luận đã được xác minh",
+    "tài liệu có ngày phát hành và thông tin đơn vị công bố",
+    "tôi sẽ chờ xác nhận trước khi chia sẻ"
+]
+
+def train_risk_model():
+    if not SKLEARN_AVAILABLE:
+        return None, None
+    texts = RISK_EXAMPLES + SAFE_EXAMPLES
+    labels = ["có_dấu_hiệu"] * len(RISK_EXAMPLES) + ["ít_dấu_hiệu"] * len(SAFE_EXAMPLES)
+    vectorizer = CountVectorizer(ngram_range=(1, 2), token_pattern=r"(?u)\b\w+\b")
+    matrix = vectorizer.fit_transform(texts)
+    model = MultinomialNB(alpha=0.5)
+    model.fit(matrix, labels)
+    return vectorizer, model
+
+RISK_VECTORIZER, RISK_MODEL = train_risk_model()
 
 def detect_signals(content):
-    groups = {
-        "Ngôn ngữ giật gân": ["sốc", "kinh hoàng", "chấn động", "không thể tin", "bí mật động trời"],
-        "Thúc giục chia sẻ": ["chia sẻ ngay", "share ngay", "gửi cho mọi người", "đừng bỏ lỡ"],
-        "Nguồn không rõ ràng": ["nghe nói", "người ta bảo", "theo nguồn tin", "có người nói"],
-        "Khẳng định tuyệt đối": ["100% đúng", "chắc chắn", "không bao giờ sai", "tất cả đều"],
-        "Tạo áp lực và sợ hãi": ["nguy hiểm", "khẩn cấp", "cảnh báo ngay", "nếu không sẽ"]
-    }
+    text = normalize(content)
     found = []
-    lowered = str(content).lower()
-    for category, keywords in groups.items():
-        matches = [word for word in keywords if word in lowered]
+    for category, keywords in SIGNAL_GROUPS.items():
+        matches = [word for word in keywords if word in text]
         if matches:
             found.append({"category": category, "keywords": matches})
-    score = min(len(found) * 20, 100)
-    return score, found
+    return found
 
+def analyze_content(content):
+    found = detect_signals(content)
+    # Transparent heuristic: each distinct signal group contributes 9 points,
+    # repeated matching phrases add a small amount; this is NOT a probability.
+    group_points = min(len(found) * 9, 63)
+    match_count = sum(len(item["keywords"]) for item in found)
+    phrase_points = min(max(match_count - len(found), 0) * 3, 18)
+    keyword_score = min(group_points + phrase_points, 81)
 
-def risk_label(score):
-    if score >= 60:
-        return "Nhiều dấu hiệu cần kiểm tra", "#D62828"
-    if score >= 20:
-        return "Có dấu hiệu cần chú ý", "#B77900"
-    return "Ít dấu hiệu theo bộ lọc từ khóa", "#16834A"
+    ml_score = None
+    ml_label = "Chưa có mô hình ML"
+    if RISK_MODEL is not None:
+        probabilities = RISK_MODEL.predict_proba(RISK_VECTORIZER.transform([content]))[0]
+        classes = list(RISK_MODEL.classes_)
+        risk_index = classes.index("có_dấu_hiệu")
+        ml_score = float(probabilities[risk_index] * 100)
+        ml_label = "Mô hình ML nhận diện nhiều đặc trưng đáng chú ý" if ml_score >= 50 else "Mô hình ML nhận diện ít đặc trưng rủi ro"
 
+    # Hybrid score combines rule signals and the local ML model.
+    if ml_score is not None:
+        score = round(keyword_score * 0.65 + ml_score * 0.35)
+    else:
+        score = keyword_score
+    score = max(0, min(100, score))
 
+    if score >= 65:
+        level = "Nhiều dấu hiệu cần kiểm tra"
+        color = "#D62828"
+    elif score >= 35:
+        level = "Có một số dấu hiệu đáng chú ý"
+        color = "#B77900"
+    elif score >= 15:
+        level = "Có ít dấu hiệu cần xem xét"
+        color = "#B77900"
+    else:
+        level = "Ít dấu hiệu theo hệ thống hiện tại"
+        color = "#16834A"
+
+    if found:
+        explanations = {
+            "Ngôn ngữ giật gân": "Cách diễn đạt gây sốc có thể tác động đến cảm xúc và làm người đọc ít chú ý đến bằng chứng.",
+            "Thúc giục hành động hoặc chia sẻ": "Lời thúc giục làm giảm thời gian cân nhắc và kiểm chứng.",
+            "Nguồn tin mơ hồ": "Cụm từ không xác định tác giả hoặc nguồn gốc khiến thông tin khó truy xuất.",
+            "Khẳng định tuyệt đối hoặc thiếu điều kiện": "Khẳng định tuyệt đối cần được kiểm tra bằng dữ liệu và điều kiện cụ thể.",
+            "Tạo áp lực và sợ hãi": "Nội dung tạo áp lực có thể khiến người đọc phản ứng vội.",
+            "Hứa hẹn lợi ích bất thường": "Lời hứa lợi ích cần được kiểm tra về đơn vị tổ chức, điều kiện và tính xác thực.",
+            "Yêu cầu dữ liệu cá nhân hoặc tài khoản": "Yêu cầu mật khẩu, OTP hoặc dữ liệu riêng tư là dấu hiệu cần đặc biệt thận trọng.",
+            "Thiếu bằng chứng hoặc tài liệu gốc": "Thiếu nguồn và tài liệu gốc làm giảm khả năng kiểm chứng.",
+            "Mạo danh hoặc tạo vẻ chính thức": "Cách tự nhận là đại diện không thay thế được xác nhận từ kênh chính thức.",
+            "Kích động cảm xúc hoặc chia rẽ": "Ngôn ngữ kích động có thể thúc đẩy phản ứng thay vì đánh giá bằng chứng.",
+            "Dấu hiệu nội dung thiếu bối cảnh": "Hình ảnh hoặc video thiếu thời gian, địa điểm và nguồn gốc có thể bị hiểu sai."
+        }
+    else:
+        explanations = {}
+
+    return {
+        "score": score, "keyword_score": keyword_score,
+        "ml_score": ml_score, "ml_label": ml_label,
+        "level": level, "color": color,
+        "signals": found, "explanations": explanations,
+        "match_count": match_count
+    }
+
+# ============================================================
+# 3. INTERNAL CHATBOT RESPONSE ENGINE
+# ============================================================
 def offline_chat_reply(user_text):
-    """Internal response pipeline: intent classifier + context + rules + response templates."""
     text = user_text.strip()
-    lowered = text.lower()
-    intent, confidence = classify_intent(text)
+    lowered = normalize(text)
 
-    # Context-aware follow-up rules.
+    # Privacy protection
+    if re.search(r"\b\d{8,}\b", text) or any(
+        phrase in lowered for phrase in
+        ["mật khẩu của tôi", "otp của tôi", "địa chỉ nhà tôi", "số thẻ của tôi"]
+    ):
+        return "Em không cần gửi thông tin cá nhân, mật khẩu hoặc mã OTP ở đây. Hãy xóa dữ liệu riêng tư và chỉ gửi ví dụ giả lập nhé."
+
+    # Follow-up context
     if any(x in lowered for x in ["nói rõ hơn", "giải thích thêm", "ví dụ", "cụ thể hơn"]):
         previous = st.session_state.chat_memory[-1]["intent"] if st.session_state.chat_memory else ""
-        if previous == "verify":
-            return ("Ví dụ: nếu em thấy một thông báo được chuyển tiếp, hãy tìm thông báo gốc trên kênh chính thức, "
-                    "kiểm tra ngày đăng và người ban hành, rồi đối chiếu với một nguồn độc lập.")
-        if previous == "source":
-            return ("Ví dụ: một ảnh chụp màn hình không ghi tác giả hoặc ngày đăng chưa đủ để xác định nguồn. "
-                    "Em cần tìm trang đăng ban đầu và kiểm tra đơn vị chịu trách nhiệm.")
-        if previous == "misinformation":
-            return ("Ví dụ: tiêu đề viết 'mọi người phải chia sẻ ngay' là dấu hiệu tạo áp lực. "
-                    "Nó đáng để kiểm tra, nhưng chưa tự chứng minh nội dung sai.")
-        return "Em có thể gửi một ví dụ hư cấu hoặc mô tả câu hỏi cụ thể hơn; mình sẽ phân tích theo từng bước."
+        followups = {
+            "verify": "Ví dụ: nếu thấy thông báo được chuyển tiếp, hãy tìm thông báo gốc trên kênh chính thức, kiểm tra ngày đăng và người ban hành, rồi đối chiếu với nguồn độc lập.",
+            "source": "Ví dụ: ảnh chụp màn hình không ghi tác giả hoặc ngày đăng chưa đủ để xác định nguồn. Hãy tìm trang đăng ban đầu và đơn vị chịu trách nhiệm.",
+            "misinformation": "Ví dụ: tiêu đề yêu cầu 'chia sẻ ngay' là dấu hiệu tạo áp lực. Nó đáng để kiểm tra, nhưng chưa tự chứng minh nội dung sai."
+        }
+        return followups.get(previous, "Em có thể gửi một ví dụ hư cấu hoặc mô tả câu hỏi cụ thể hơn; mình sẽ phân tích theo từng bước.")
 
-    # Personal-data guard.
-    if re.search(r"\b\d{8,}\b", text) or any(word in lowered for word in ["mật khẩu của tôi", "otp của tôi", "địa chỉ nhà tôi"]):
-        return "Em không cần gửi thông tin cá nhân, mật khẩu hoặc mã OTP ở đây. Hãy xóa những dữ liệu riêng tư khỏi nội dung và chỉ gửi ví dụ giả lập nhé."
-
+    intent, confidence = classify_intent(text)
     if intent == "fallback":
-        return ("Mình chưa hiểu thật chắc ý em. Mình hiện tập trung vào năng lực số, tin giả, nguồn tin, "
-                "kiểm chứng thông tin và an toàn dữ liệu. Em thử diễn đạt lại bằng một câu cụ thể hơn nhé.")
+        # A direct signal-analysis response for questions containing a post
+        result = analyze_content(text)
+        if result["signals"]:
+            names = ", ".join(x["category"] for x in result["signals"][:4])
+            return (
+                f"Mình nhận thấy nội dung có một số dấu hiệu cần xem xét: {names}. "
+                "Đây chưa phải kết luận đúng hoặc sai. Em hãy kiểm tra nguồn gốc, tác giả, thời điểm và bằng chứng độc lập. "
+                "Nếu muốn, em có thể dán nội dung vào mục Phân tích thông tin để xem báo cáo chi tiết."
+            )
+        return ("Mình chưa hiểu thật chắc ý em. Mình hiện tập trung vào tin giả, nguồn tin, kiểm chứng thông tin và an toàn dữ liệu. "
+                "Em thử diễn đạt lại bằng một câu cụ thể hơn nhé.")
+
     answers = INTENT_RESPONSES.get(intent, INTENT_RESPONSES["about"])
     answer = answers[len(st.session_state.chat_history) % len(answers)]
-    st.session_state.chat_memory.append({"intent": intent, "user": text})
+    st.session_state.chat_memory.append({"intent": intent, "user": text, "confidence": confidence})
     st.session_state.chat_memory = st.session_state.chat_memory[-10:]
     return answer
 
-
 # ============================================================
-# 2. ADAPTIVE FICTIONAL SCENARIO ENGINE (OFFLINE)
+# 4. FICTIONAL SCENARIO ENGINE
 # ============================================================
-
 SCENARIOS = {
     "Thông báo trường học hư cấu chưa xác minh":
-        "Một tài khoản học sinh hư cấu đăng thông báo rằng lịch sinh hoạt của một câu lạc bộ sẽ thay đổi, nhưng không đính kèm thông báo gốc.",
+        "Một tài khoản học sinh hư cấu đăng thông báo rằng lịch sinh hoạt câu lạc bộ sẽ thay đổi, nhưng không đính kèm thông báo gốc.",
     "Bài đăng ưu đãi hư cấu":
-        "Một bài đăng hư cấu giới thiệu ưu đãi rất hấp dẫn nhưng không nêu rõ đơn vị tổ chức hoặc điều kiện áp dụng.",
+        "Một bài đăng hư cấu giới thiệu ưu đãi hấp dẫn nhưng không nêu rõ đơn vị tổ chức hoặc điều kiện áp dụng.",
     "Tin đồn hư cấu trên mạng":
         "Một bài đăng hư cấu thuật lại lời đồn không có nguồn độc lập hoặc bằng chứng đi kèm.",
     "Hình ảnh hư cấu thiếu bối cảnh":
         "Một bài đăng hư cấu sử dụng hình ảnh không có thông tin về thời gian, địa điểm và nguồn gốc."
 }
 
-
 def start_simulation(topic):
     openings = {
         "Thông báo trường học hư cấu chưa xác minh":
             "Mình vừa thấy một bài đăng nói lịch sinh hoạt của câu lạc bộ tuần tới sẽ thay đổi. Bài đăng chưa kèm thông báo gốc, nhưng vài tài khoản đã chia sẻ lại. Theo bạn, mình có nên tin ngay không?",
         "Bài đăng ưu đãi hư cấu":
-            "Mình thấy một bài đăng giới thiệu ưu đãi rất hấp dẫn. Bài viết không ghi rõ đơn vị tổ chức, nhưng bình luận có vẻ rất hào hứng. Bạn nghĩ thông tin này có đáng tin không?",
+            "Mình thấy một bài đăng giới thiệu ưu đãi rất hấp dẫn. Bài viết không ghi rõ đơn vị tổ chức, nhưng bình luận có vẻ hào hứng. Bạn nghĩ thông tin này có đáng tin không?",
         "Tin đồn hư cấu trên mạng":
-            "Có một bài đăng đang thuật lại lời đồn trong một cộng đồng hoàn toàn hư cấu. Bài viết không đưa bằng chứng, nhưng có nhiều lượt bình luận. Bạn sẽ đánh giá thế nào?",
+            "Có một bài đăng đang thuật lại lời đồn trong một cộng đồng hoàn toàn hư cấu. Bài viết không đưa bằng chứng, nhưng có nhiều bình luận. Bạn sẽ đánh giá thế nào?",
         "Hình ảnh hư cấu thiếu bối cảnh":
-            "Mình thấy một hình ảnh được chia sẻ với lời chú thích rằng nó vừa được chụp gần đây. Bài đăng không ghi thời gian, địa điểm hay nguồn ảnh. Bạn nghĩ cần làm rõ điều gì?"
+            "Mình thấy một hình ảnh được chia sẻ với chú thích rằng nó vừa được chụp gần đây. Bài đăng không ghi thời gian, địa điểm hay nguồn ảnh. Bạn nghĩ cần làm rõ điều gì?"
     }
     st.session_state.sim_topic = topic
     st.session_state.sim_messages = [{"role": "assistant", "content": openings[topic]}]
@@ -360,30 +487,23 @@ def start_simulation(topic):
     st.session_state.sim_report = None
     st.session_state.sim_turns = 0
 
-
 def simulation_reply(student_text):
-    """Bounded offline dialogue; never asks the student to share anything externally."""
-    text = student_text.lower()
+    text = normalize(student_text)
     if any(k in text for k in ["nguồn", "bằng chứng", "ai đăng", "tác giả", "thông báo gốc"]):
-        answer = ("Mình chưa thấy bài đăng gốc hoặc tài liệu đi kèm. Mình chỉ đọc được nội dung đang được chia sẻ lại, "
-                  "nên chưa thể chỉ ra ai chịu trách nhiệm về thông tin này. Bạn nghĩ còn cần biết điều gì?")
+        answer = "Mình chưa thấy bài đăng gốc hoặc tài liệu đi kèm. Mình chỉ đọc nội dung đang được chia sẻ lại nên chưa xác định được ai chịu trách nhiệm. Bạn nghĩ còn cần biết điều gì?"
     elif any(k in text for k in ["kiểm tra", "xác minh", "đối chiếu", "chính thức", "nguồn độc lập"]):
-        answer = ("Mình chưa đối chiếu với nguồn độc lập nào. Có lẽ mình đang dựa quá nhiều vào nội dung được chuyển tiếp. "
-                  "Bạn sẽ ưu tiên kiểm tra yếu tố nào trước?")
+        answer = "Mình chưa đối chiếu với nguồn độc lập nào. Có lẽ mình đang dựa quá nhiều vào nội dung được chuyển tiếp. Bạn sẽ ưu tiên kiểm tra yếu tố nào trước?"
     elif any(k in text for k in ["không tin", "chưa tin", "không chia sẻ", "chưa chia sẻ", "nghi ngờ"]):
-        answer = ("Đó là một lựa chọn thận trọng. Mình vẫn tò mò: dấu hiệu cụ thể nào khiến bạn chưa muốn tin nội dung này?")
+        answer = "Đó là lựa chọn thận trọng. Dấu hiệu cụ thể nào khiến bạn chưa muốn tin nội dung này?"
     elif any(k in text for k in ["nhiều người", "đám đông", "bình luận", "lượt chia sẻ"]):
-        answer = ("Đúng là có nhiều người đang nhắc đến, nhưng số lượt tương tác không cho mình biết thông tin có bằng chứng hay không. "
-                  "Bạn nghĩ mức độ phổ biến có đủ để xác nhận nội dung không?")
+        answer = "Có nhiều người nhắc đến, nhưng số lượt tương tác không cho biết thông tin có bằng chứng hay không. Mức độ phổ biến có đủ để xác nhận nội dung không?"
     else:
-        answer = ("Mình chưa có thêm bằng chứng ngoài nội dung bài đăng. Bạn có thể nêu câu hỏi mà bạn muốn người đăng phải trả lời "
-                  "trước khi đánh giá thông tin này không?")
+        answer = "Mình chưa có thêm bằng chứng ngoài nội dung bài đăng. Bạn có thể nêu câu hỏi mà bạn muốn người đăng phải trả lời trước khi đánh giá thông tin này không?"
     st.session_state.sim_messages.append({"role": "user", "content": student_text})
     st.session_state.sim_messages.append({"role": "assistant", "content": answer})
     st.session_state.sim_turns += 1
     if st.session_state.sim_turns >= 6:
         st.session_state.sim_finished = True
-
 
 def evaluate_simulation():
     transcript = " ".join(m["content"].lower() for m in st.session_state.sim_messages if m["role"] == "user")
@@ -394,83 +514,62 @@ def evaluate_simulation():
         "Nhận diện áp lực đám đông": ["nhiều người", "lượt chia sẻ", "bình luận", "đám đông", "phổ biến"],
         "Quyết định thận trọng": ["không chia sẻ", "chưa chia sẻ", "chưa tin", "chờ", "xác nhận"]
     }
-    lines = []
-    total = 0
+    lines, total = [], 0
     for name, words in criteria.items():
         hits = [w for w in words if w in transcript]
         score = min(4, len(hits) + (1 if len(hits) >= 2 else 0))
         total += score
-        evidence = ", ".join(hits) if hits else "Chưa thể hiện rõ trong câu trả lời"
-        lines.append(f"- **{name}: {score}/4** — Dấu hiệu ghi nhận: {evidence}.")
-    if total <= 5:
-        level = "Cần rèn luyện thêm"
-    elif total <= 10:
-        level = "Đang hình thành"
-    elif total <= 15:
-        level = "Khá tốt"
-    else:
-        level = "Rất tốt"
-    report = (
+        lines.append(f"- **{name}: {score}/4** — Dấu hiệu ghi nhận: {', '.join(hits) if hits else 'Chưa thể hiện rõ'}.")
+    level = "Cần rèn luyện thêm" if total <= 5 else "Đang hình thành" if total <= 10 else "Khá tốt" if total <= 15 else "Rất tốt"
+    st.session_state.sim_report = (
         f"**ĐIỂM TỔNG: {total}/20**\n\n**MỨC ĐỘ: {level}**\n\n"
         "**ĐÁNH GIÁ TỪNG TIÊU CHÍ**\n" + "\n".join(lines) +
         "\n\n**GỢI Ý LUYỆN TẬP**\n"
-        "- Tập truy ngược về bài đăng hoặc tài liệu gốc.\n"
+        "- Truy ngược về bài đăng hoặc tài liệu gốc.\n"
         "- Phân biệt mức độ phổ biến với bằng chứng xác thực.\n"
-        "- Nêu rõ điều gì đã biết, điều gì chưa biết và điều gì cần kiểm tra.\n\n"
-        "**LƯU Ý KHOA HỌC:** Đây là phản hồi thử nghiệm dựa trên từ khóa trong một phiên hội thoại, "
-        "không phải thang đo đã chuẩn hóa và không đại diện cho năng lực cố định của học sinh."
+        "- Nêu rõ điều gì đã biết, chưa biết và cần kiểm tra.\n\n"
+        "**LƯU Ý:** Đây là phản hồi thử nghiệm dựa trên nội dung hội thoại, không phải thang đo đã chuẩn hóa."
     )
-    st.session_state.sim_report = report
     st.session_state.sim_finished = True
     st.session_state.scenario_done += 1
     save_record("Mô phỏng: " + st.session_state.sim_topic, "", "Mô phỏng hội thoại nội bộ")
 
-
 # ============================================================
-# 3. SIDEBAR - SIX MAIN SECTIONS
+# 5. SIDEBAR - SIX MAIN SECTIONS
 # ============================================================
-
 with st.sidebar:
     st.markdown("""
     <div style="text-align:center;padding:18px 5px;">
       <div style="font-size:42px;">🌐</div>
       <div style="font-size:22px;font-weight:900;">SOCIAL SANDBOX</div>
-      <div style="font-size:11px;font-weight:700;">OFFLINE DIGITAL LEARNING AI</div>
+      <div style="font-size:11px;font-weight:700;">OFFLINE HYBRID AI</div>
     </div>
     """, unsafe_allow_html=True)
     st.divider()
-    page = st.radio(
-        "ĐIỀU HƯỚNG",
-        [
-            "🏠 Tổng quan",
-            "🔍 Phân tích thông tin",
-            "🛡️ Phòng kiểm chứng",
-            "🤖 AI Chatbot & Mô phỏng",
-            "🧠 Phản hồi thích ứng",
-            "📊 Thống kê nghiên cứu"
-        ]
-    )
+    page = st.radio("ĐIỀU HƯỚNG", [
+        "🏠 Tổng quan",
+        "🔍 Phân tích thông tin",
+        "🛡️ Phòng kiểm chứng",
+        "🤖 AI Chatbot & Mô phỏng",
+        "🧠 Phản hồi thích ứng",
+        "📊 Thống kê nghiên cứu"
+    ])
     st.divider()
     st.markdown("### 🎓 Đối tượng sử dụng")
     st.caption("Học sinh trung học")
     st.markdown("### 🎯 Mục tiêu")
     st.caption("Phát triển năng lực số, tư duy phản biện và kỹ năng xác thực thông tin.")
     st.divider()
-    st.caption("SOCIAL SANDBOX AI • OFFLINE ENGINE V3.0")
-
-
-# --------------------------- HEADER -------------------------
+    st.caption("SOCIAL SANDBOX AI • OFFLINE ENGINE V4.0")
 
 st.markdown("""
 <div class="main-title">SOCIAL SANDBOX AI</div>
 <div class="main-subtitle">DIGITAL LITERACY • CRITICAL THINKING • RESPONSIBLE SHARING</div>
 """, unsafe_allow_html=True)
 
-
 # ============================================================
 # PAGE 1 - OVERVIEW
 # ============================================================
-
 if page == "🏠 Tổng quan":
     st.markdown("""
     <div class="hero">
@@ -480,7 +579,6 @@ if page == "🏠 Tổng quan":
       đánh giá nguồn tin và hình thành thói quen sử dụng thông tin có trách nhiệm.</p>
     </div>
     """, unsafe_allow_html=True)
-
     st.markdown('<div class="section-title">📌 Tổng quan hoạt động</div>', unsafe_allow_html=True)
     cols = st.columns(4)
     metrics = [
@@ -492,63 +590,80 @@ if page == "🏠 Tổng quan":
     for col, (label, value) in zip(cols, metrics):
         with col:
             st.metric(label, value)
-
     st.markdown('<div class="section-title">🧩 Các thành phần AI nội bộ</div>', unsafe_allow_html=True)
     c1, c2 = st.columns(2)
     with c1:
-        card("NLP Engine", "Tách từ cơ bản và nhận diện ý định câu hỏi tiếng Việt.")
-        card("Machine Learning nhẹ", "Bộ phân loại Naive Bayes được huấn luyện từ tập ví dụ tích hợp trong mã nguồn.")
+        card("NLP Engine", "Chuẩn hóa văn bản, phân tích cụm từ và nhận diện ý định.")
+        card("Machine Learning", "Naive Bayes được huấn luyện từ tập ví dụ tiếng Việt tích hợp.")
     with c2:
-        card("Conversation Memory", "Lưu một phần lịch sử hội thoại trong phiên Streamlit để hiểu câu hỏi tiếp nối.")
-        card("Response Engine", "Kết hợp ý định, ngữ cảnh và quy tắc an toàn để tạo phản hồi.")
-    st.info("AI hiện chạy hoàn toàn nội bộ bằng Python. Không cần API key và không gửi nội dung trò chuyện đến nhà cung cấp AI bên ngoài.")
-
+        card("Signal Detection", "Bộ từ khóa mở rộng nhận diện 11 nhóm dấu hiệu nội dung.")
+        card("Conversation Memory", "Lưu lịch sử và một phần ngữ cảnh trong phiên Streamlit.")
+    if SKLEARN_AVAILABLE:
+        st.success("Machine Learning đang hoạt động: scikit-learn đã được tải.")
+    else:
+        st.warning("Chưa tìm thấy scikit-learn. Hãy thêm scikit-learn vào requirements.txt rồi khởi động lại ứng dụng.")
+    st.info("AI chạy nội bộ bằng Python; không cần API key và không gửi nội dung đến Gemini hoặc dịch vụ AI bên ngoài.")
+    st.caption("Mô hình tích hợp là mô hình ML nhỏ được huấn luyện từ dữ liệu mẫu, không phải mô hình ngôn ngữ lớn và không tự truy cập Internet.")
 
 # ============================================================
 # PAGE 2 - INFORMATION ANALYSIS
 # ============================================================
-
 elif page == "🔍 Phân tích thông tin":
-    st.markdown('<div class="section-title">🔍 Phân tích thông tin bằng AI nội bộ</div>', unsafe_allow_html=True)
-    card("Hướng dẫn", "Nhập bài viết hoặc thông báo. Hệ thống sẽ tìm dấu hiệu ngôn ngữ và đưa ra gợi ý kiểm chứng. Đây không phải công cụ xác minh sự thật tự động.")
-    content = st.text_area("NỘI DUNG CẦN PHÂN TÍCH", height=220, placeholder="Dán nội dung giả lập hoặc bài viết cần xem xét...")
-    if st.button("🚀 BẮT ĐẦU PHÂN TÍCH", use_container_width=True):
+    st.markdown('<div class="section-title">🔍 Phân tích thông tin bằng Hybrid AI</div>', unsafe_allow_html=True)
+    card("Hướng dẫn", "Dán bài viết hoặc thông báo cần xem xét. AI kết hợp bộ nhận diện từ khóa và mô hình Machine Learning nội bộ để phát hiện dấu hiệu đáng chú ý.")
+    content = st.text_area("NỘI DUNG CẦN PHÂN TÍCH", height=230, placeholder="Dán nội dung giả lập hoặc bài viết cần xem xét...")
+    if st.button("🚀 PHÂN TÍCH BẰNG AI NỘI BỘ", use_container_width=True):
         if len(content.strip()) < 10:
             st.warning("Vui lòng nhập nội dung dài hơn 10 ký tự.")
         else:
+            with st.spinner("Hybrid AI đang phân tích nội dung..."):
+                result = analyze_content(content)
             st.session_state.analysis_count += 1
-            score, detected = detect_signals(content)
-            label, color = risk_label(score)
-            st.session_state.last_analysis = {"content": content, "score": score, "detected": detected}
+            st.session_state.last_analysis = {"content": content, **result}
+            st.markdown("### 📊 Kết quả phân tích")
             st.markdown(f"""
             <div class="light-card">
-              <div class="card-title">Điểm dấu hiệu theo bộ lọc từ khóa</div>
-              <div style="font-size:38px;font-weight:900;color:{color};">{score}/100</div>
-              <b style="color:{color};">{label}</b>
-              <p style="color:#000">Đây là chỉ số heuristic, không phải xác suất nội dung sai lệch.</p>
+              <div class="card-title">Mức độ dấu hiệu cần xem xét</div>
+              <div style="font-size:42px;font-weight:900;color:{result['color']};">{result['score']}/100</div>
+              <b style="color:{result['color']};">{html.escape(result['level'])}</b>
+              <p>Điểm tổng hợp từ bộ quy tắc và mô hình ML; không phải xác suất bài viết là tin giả.</p>
             </div>
             """, unsafe_allow_html=True)
-            if detected:
-                st.markdown("### Các dấu hiệu phát hiện được")
-                for item in detected:
-                    card(item["category"], "Từ khóa liên quan: " + ", ".join(item["keywords"]))
+            a, b, c = st.columns(3)
+            a.metric("Điểm từ khóa", f"{result['keyword_score']}/100")
+            b.metric("Số nhóm dấu hiệu", len(result["signals"]))
+            c.metric("Cụm từ khớp", result["match_count"])
+            if result["ml_score"] is not None:
+                st.markdown("### 🧠 Nhận định của mô hình Machine Learning")
+                st.write(result["ml_label"])
+                st.caption(f"Điểm đặc trưng do mô hình nội bộ ước lượng: {result['ml_score']:.1f}/100. Đây không phải xác suất đã hiệu chuẩn.")
             else:
-                st.info("Không phát hiện từ khóa thuộc các nhóm đã thiết lập. Điều này không chứng minh nội dung chính xác.")
-            intent, confidence = classify_intent(content)
-            card("Nhận diện chủ đề bằng NLP", f"Nhóm gần nhất: {intent} · Độ tin cậy tương đối của bộ phân loại: {confidence:.2f}")
-            st.markdown("### Gợi ý kiểm chứng")
-            st.write("1. Tìm nguồn đăng tải ban đầu.")
-            st.write("2. Kiểm tra tác giả, đơn vị và thời điểm.")
-            st.write("3. Tìm tài liệu hoặc bằng chứng gốc.")
-            st.write("4. Đối chiếu với nguồn độc lập.")
-            st.write("5. Chưa chia sẻ nếu chưa đủ căn cứ.")
-            save_record(content, score, "Phân tích thông tin nội bộ")
-
+                st.warning("ML chưa hoạt động do thiếu scikit-learn. Bộ từ khóa vẫn có thể chạy.")
+            st.markdown("### 🔎 Các nhóm dấu hiệu phát hiện")
+            if result["signals"]:
+                for item in result["signals"]:
+                    with st.expander(f"⚠️ {item['category']} — {len(item['keywords'])} cụm từ"):
+                        st.write("**Cụm từ khớp:** " + ", ".join(item["keywords"]))
+                        st.write(result["explanations"][item["category"]])
+            else:
+                st.info("Không phát hiện cụm từ thuộc bộ từ khóa hiện tại. Điều này không chứng minh nội dung chính xác.")
+            st.markdown("### ✅ Gợi ý kiểm chứng")
+            for step in [
+                "Tìm nguồn đăng tải ban đầu và kiểm tra tài khoản/trang đăng.",
+                "Kiểm tra tác giả, đơn vị chịu trách nhiệm và thời điểm đăng.",
+                "Tìm tài liệu, dữ liệu hoặc bằng chứng gốc.",
+                "Đối chiếu với ít nhất một nguồn độc lập, đáng tin cậy.",
+                "Chưa chia sẻ nếu chưa đủ căn cứ; không cung cấp dữ liệu cá nhân."
+            ]:
+                st.write("• " + step)
+            save_record(content, result["score"], "Phân tích Hybrid AI")
+    if st.session_state.last_analysis:
+        with st.expander("Xem nội dung phân tích gần nhất"):
+            st.write(st.session_state.last_analysis["content"])
 
 # ============================================================
 # PAGE 3 - VERIFICATION ROOM
 # ============================================================
-
 elif page == "🛡️ Phòng kiểm chứng":
     st.markdown('<div class="section-title">🛡️ Phòng kiểm chứng thông tin</div>', unsafe_allow_html=True)
     card("Nhiệm vụ học tập", "Thực hiện quy trình 5 bước trước khi tin tưởng hoặc chia sẻ thông tin trên môi trường số.")
@@ -572,14 +687,12 @@ elif page == "🛡️ Phòng kiểm chứng":
         else:
             st.warning("Em hãy hoàn thành các bước còn lại.")
 
-
 # ============================================================
-# PAGE 4 - INTERNAL CHATBOT + SIMULATION
+# PAGE 4 - CHATBOT + SIMULATION
 # ============================================================
-
 elif page == "🤖 AI Chatbot & Mô phỏng":
     st.markdown('<div class="section-title">🤖 Social Sandbox AI – Chatbot nội bộ</div>', unsafe_allow_html=True)
-    st.caption("Hybrid AI • NLP + Naive Bayes + Conversation Memory + Rule-based Response")
+    st.caption("Hybrid AI • NLP + Naive Bayes + Conversation Memory + Response Rules")
     tab_chat, tab_sim = st.tabs(["💬 Trò chuyện với AI", "🎭 Mô phỏng mạng xã hội"])
 
     with tab_chat:
@@ -597,30 +710,27 @@ elif page == "🤖 AI Chatbot & Mô phỏng":
                     answer = offline_chat_reply(user_prompt.strip())
                 st.session_state.chat_history.append({"role": "assistant", "content": answer})
                 st.rerun()
-
         col_a, col_b = st.columns(2)
         with col_a:
-            if st.button("🧹 Xóa hội thoại", use_container_width=True):
+            if st.button("🧹 XÓA HỘI THOẠI", use_container_width=True):
                 st.session_state.chat_history = []
                 st.session_state.chat_memory = []
                 st.rerun()
         with col_b:
-            if st.button("📥 Tải hội thoại", use_container_width=True):
-                transcript = "\n\n".join(
-                    ("Học sinh: " if m["role"] == "user" else "Social Sandbox AI: ") + m["content"]
-                    for m in st.session_state.chat_history
-                )
-                st.download_button("Tải tệp TXT", transcript, "social_sandbox_chat.txt", mime="text/plain", use_container_width=True)
-
+            transcript = "\n\n".join(
+                ("Học sinh: " if m["role"] == "user" else "Social Sandbox AI: ") + m["content"]
+                for m in st.session_state.chat_history
+            )
+            st.download_button("📥 TẢI HỘI THOẠI", transcript, "social_sandbox_chat.txt", mime="text/plain", use_container_width=True)
         with st.expander("AI nội bộ hoạt động như thế nào?"):
-            st.write("- NLP: tách từ tiếng Việt ở mức cơ bản.")
-            st.write("- Machine Learning: phân loại ý định bằng Multinomial Naive Bayes.")
+            st.write("- NLP: chuẩn hóa và phân tích từ/cụm từ tiếng Việt.")
+            st.write("- Machine Learning: Naive Bayes phân loại ý định và đặc trưng nội dung.")
             st.write("- Memory: lưu ý định và lịch sử gần đây trong phiên.")
-            st.write("- Response: chọn phản hồi theo ý định và ngữ cảnh.")
-            st.caption("Phiên bản này không tự học trọng số từ từng cuộc trò chuyện; muốn huấn luyện tốt hơn cần bổ sung và kiểm thử tập dữ liệu có gán nhãn.")
+            st.write("- Response Engine: kết hợp kết quả phân loại với quy tắc phản hồi.")
+            st.caption("Mô hình không tự học từ mọi cuộc trò chuyện; cần bổ sung dữ liệu gán nhãn và đánh giá trước khi cập nhật.")
 
     with tab_sim:
-        card("Trải nghiệm mô phỏng", "Em sẽ trao đổi với một nhân vật hư cấu trong tình huống thông tin chưa được xác minh. Tình huống chỉ phục vụ học tập, không liên quan đến người hoặc tổ chức có thật.")
+        card("Trải nghiệm mô phỏng", "Em sẽ trao đổi với một nhân vật hư cấu trong tình huống thông tin chưa được xác minh. Tình huống chỉ phục vụ học tập.")
         st.warning("Không nhập họ tên, số điện thoại, địa chỉ, mật khẩu, OTP hoặc dữ liệu riêng tư.")
         if not st.session_state.sim_started:
             selected_topic = st.selectbox("CHỌN CHỦ ĐỀ MÔ PHỎNG", list(SCENARIOS.keys()))
@@ -662,13 +772,8 @@ elif page == "🤖 AI Chatbot & Mô phỏng":
             if st.session_state.sim_report:
                 st.markdown("### 📊 BÁO CÁO CUỐI PHIÊN")
                 st.markdown(st.session_state.sim_report)
-                st.download_button(
-                    "⬇️ TẢI BÁO CÁO",
-                    st.session_state.sim_report.encode("utf-8"),
-                    "social_sandbox_bao_cao.txt",
-                    mime="text/plain",
-                    use_container_width=True
-                )
+                st.download_button("⬇️ TẢI BÁO CÁO", st.session_state.sim_report.encode("utf-8"),
+                                   "social_sandbox_bao_cao.txt", mime="text/plain", use_container_width=True)
                 if st.button("➕ BẮT ĐẦU PHIÊN MỚI", use_container_width=True):
                     st.session_state.sim_started = False
                     st.session_state.sim_finished = False
@@ -677,23 +782,18 @@ elif page == "🤖 AI Chatbot & Mô phỏng":
                     st.session_state.sim_turns = 0
                     st.rerun()
 
-
 # ============================================================
 # PAGE 5 - ADAPTIVE FEEDBACK
 # ============================================================
-
 elif page == "🧠 Phản hồi thích ứng":
     st.markdown('<div class="section-title">🧠 Phản hồi thích ứng</div>', unsafe_allow_html=True)
     card("Mục tiêu", "Giúp học sinh tự đánh giá cách tiếp nhận thông tin và lựa chọn hành động phù hợp.")
-    question = st.radio(
-        "Khi gặp thông tin chưa rõ nguồn trên mạng, em thường:",
-        [
-            "Tin ngay nếu nội dung có vẻ hợp lý.",
-            "Đọc bình luận để xem mọi người nghĩ gì.",
-            "Kiểm tra nguồn và tìm thêm bằng chứng.",
-            "Chia sẻ để hỏi ý kiến bạn bè."
-        ]
-    )
+    question = st.radio("Khi gặp thông tin chưa rõ nguồn trên mạng, em thường:", [
+        "Tin ngay nếu nội dung có vẻ hợp lý.",
+        "Đọc bình luận để xem mọi người nghĩ gì.",
+        "Kiểm tra nguồn và tìm thêm bằng chứng.",
+        "Chia sẻ để hỏi ý kiến bạn bè."
+    ])
     reason = st.text_area("Vì sao em lựa chọn như vậy?", placeholder="Viết suy nghĩ của em...")
     if st.button("📩 NHẬN PHẢN HỒI", use_container_width=True):
         st.session_state.reflection_count += 1
@@ -706,11 +806,9 @@ elif page == "🧠 Phản hồi thích ứng":
         st.success("Đã ghi nhận hoạt động phản hồi.")
         save_record(question + " | " + reason, "", "Phản hồi thích ứng")
 
-
 # ============================================================
 # PAGE 6 - RESEARCH STATISTICS
 # ============================================================
-
 elif page == "📊 Thống kê nghiên cứu":
     st.markdown('<div class="section-title">📊 Thống kê nghiên cứu</div>', unsafe_allow_html=True)
     cols = st.columns(4)
@@ -723,14 +821,11 @@ elif page == "📊 Thống kê nghiên cứu":
     for col, (label, value) in zip(cols, metrics):
         with col:
             st.metric(label, value)
-
     activity = pd.DataFrame({
         "Hoạt động": ["Phân tích thông tin", "Kiểm chứng", "Phản hồi thích ứng", "Mô phỏng tình huống"],
         "Số lượt": [
-            st.session_state.analysis_count,
-            st.session_state.verified_count,
-            st.session_state.reflection_count,
-            st.session_state.scenario_done
+            st.session_state.analysis_count, st.session_state.verified_count,
+            st.session_state.reflection_count, st.session_state.scenario_done
         ]
     })
     st.markdown("### 📈 Biểu đồ hoạt động")
@@ -740,18 +835,17 @@ elif page == "📊 Thống kê nghiên cứu":
         df = pd.DataFrame(st.session_state.records)
         st.dataframe(df, use_container_width=True, hide_index=True)
         csv = df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
-        st.download_button("⬇️ TẢI DỮ LIỆU CSV", csv, "social_sandbox_data.csv", mime="text/csv", use_container_width=True)
+        st.download_button("⬇️ TẢI DỮ LIỆU CSV", csv, "social_sandbox_data.csv",
+                           mime="text/csv", use_container_width=True)
     else:
         card("Chưa có dữ liệu", "Các hoạt động sẽ được ghi nhận trong phiên sử dụng hiện tại.")
     st.warning("Dữ liệu hiện được lưu trong session của Streamlit. Khi ứng dụng khởi động lại hoặc phiên kết thúc, dữ liệu có thể bị mất.")
-    st.caption("Lưu ý nghiên cứu: số liệu trong phiên thử nghiệm không phải kết quả đánh giá đã chuẩn hóa.")
-
+    st.caption("Số liệu trong phiên thử nghiệm không phải kết quả đánh giá đã chuẩn hóa.")
 
 # ---------------------------- FOOTER ------------------------
-
 st.markdown("""
 <div class="footer">
-  SOCIAL SANDBOX AI • OFFLINE HYBRID ENGINE<br>
+  SOCIAL SANDBOX AI • OFFLINE HYBRID ENGINE V4.0<br>
   Nền tảng hỗ trợ học tập, tư duy phản biện và năng lực số<br>
   Phiên bản thử nghiệm giáo dục – không thay thế hoạt động xác minh độc lập
 </div>

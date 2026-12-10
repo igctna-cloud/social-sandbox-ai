@@ -379,19 +379,26 @@ elif page == "🧭 Phòng kiểm chứng":
 elif page == "💬 AI Chatbot & Mô phỏng":
     hero("AI Chatbot & Mô phỏng", "Trò chuyện nhiều lượt với AI chuyên về xác thực thông tin số.")
     mode = st.radio("Chế độ", ["Chatbot kiểm chứng", "Mô phỏng tình huống"], horizontal=True)
+
     if mode == "Chatbot kiểm chứng":
         if "chat_history" not in st.session_state:
             st.session_state.chat_history = []
+
         for msg in st.session_state.chat_history:
             with st.chat_message(msg["role"]):
                 st.markdown(msg["content"])
+
         prompt = st.chat_input("Hỏi AI về một bài đăng, nguồn tin hoặc cách kiểm chứng...")
         if prompt:
             st.session_state.chat_history.append({"role": "user", "content": prompt})
             with st.chat_message("user"):
                 st.markdown(prompt)
+
             if not connected:
-                reply = "Mình chưa kết nối được mô hình AI cục bộ. Em hãy mở Ollama và kiểm tra mô hình đã được tải chưa."
+                reply = (
+                    "Mình chưa kết nối được mô hình AI cục bộ. "
+                    "Em hãy kiểm tra Ollama và mô hình đã được cài đặt."
+                )
                 with st.chat_message("assistant"):
                     st.warning(reply)
             else:
@@ -400,63 +407,178 @@ elif page == "💬 AI Chatbot & Mô phỏng":
                 with st.chat_message("assistant"):
                     with st.spinner("AI đang suy nghĩ..."):
                         try:
-                            reply = local_ai(messages, temperature=0.35, max_tokens=450)
+                            reply = local_ai(messages, temperature=0.45, max_tokens=450)
                             st.markdown(reply)
                         except Exception as exc:
                             reply = f"Mình chưa thể phản hồi do lỗi kết nối mô hình cục bộ: {exc}"
                             st.error(reply)
+
             st.session_state.chat_history.append({"role": "assistant", "content": reply})
             save_record("chat", prompt, reply)
+
         if st.button("Xóa lịch sử hội thoại"):
             st.session_state.chat_history = []
             st.rerun()
+
     else:
         scenarios = {
-            "Ưu đãi học tập không rõ đơn vị tổ chức": (
-                "Một bài đăng nói rằng học sinh có thể nhận bộ tài liệu học tập miễn phí nếu điền thông tin vào một biểu mẫu. "
-                "Bài viết không ghi rõ đơn vị tổ chức và không dẫn nguồn chính thức."
-            ),
             "Tin đồn về lịch nghỉ học": (
-                "Một ảnh chụp màn hình lan truyền trong nhóm lớp nói rằng ngày mai toàn trường nghỉ học, "
-                "nhưng ảnh không có ngày phát hành và không thấy tên người ký."
+                "Một ảnh chụp màn hình lan truyền trong nhóm lớp nói rằng ngày mai toàn trường nghỉ học. "
+                "Ảnh không có ngày phát hành, tên người ký hoặc đường dẫn đến thông báo chính thức."
             ),
             "Thông báo học bổng chưa rõ nguồn": (
-                "Một bài đăng thông báo có học bổng dành cho học sinh, yêu cầu người đọc đăng ký qua liên kết lạ "
-                "nhưng không dẫn đến trang chính thức của đơn vị cấp học bổng."
+                "Một bài đăng nói có học bổng dành cho học sinh nhưng không nêu rõ đơn vị cấp, "
+                "không dẫn đến trang chính thức và thông tin còn thiếu căn cứ."
+            ),
+            "Ưu đãi học tập không rõ đơn vị tổ chức": (
+                "Một bài đăng nói học sinh có thể nhận tài liệu miễn phí qua một biểu mẫu. "
+                "Bài viết không ghi rõ đơn vị tổ chức và không dẫn nguồn chính thức."
             ),
         }
+
         selected = st.selectbox("Chọn tình huống", list(scenarios.keys()))
-        st.markdown(f'<div class="panel"><h3>Tình huống</h3><p>{scenarios[selected]}</p></div>', unsafe_allow_html=True)
-        student_reply = st.text_area("Em sẽ phản hồi hoặc xử lý tình huống này như thế nào?", height=110)
-        if st.button("Gửi câu trả lời để AI phản hồi", type="primary", use_container_width=True):
-            if not student_reply.strip():
-                st.error("Em hãy nhập câu trả lời trước.")
-            elif not connected:
+        st.markdown(
+            f'<div class="panel"><h3>Tình huống</h3><p>{scenarios[selected]}</p></div>',
+            unsafe_allow_html=True,
+        )
+
+        # Mỗi tình huống có một lịch sử riêng trong phiên Streamlit.
+        sim_key = f"simulation_history_{selected}"
+        if sim_key not in st.session_state:
+            st.session_state[sim_key] = []
+
+        history = st.session_state[sim_key]
+        st.caption("AI sẽ nhập vai một người đang tin và chia sẻ lại thông tin chưa được xác minh. "
+                   "Đây là mô phỏng giáo dục; không sử dụng thông tin cá nhân thật.")
+
+        if not history:
+            st.info(
+                "Bắt đầu tình huống: Một người bạn nhắn rằng: "
+                f"“Mình vừa thấy thông tin này: {scenarios[selected]} "
+                "Mình nghĩ có thể đúng đấy. Bạn thấy sao?”"
+            )
+        else:
+            for item in history:
+                with st.chat_message(item["role"]):
+                    st.markdown(item["content"])
+
+        student_reply = st.chat_input(
+            "Em hãy trả lời nhân vật AI mô phỏng...",
+            key=f"simulation_input_{selected}",
+        )
+
+        if student_reply:
+            history.append({"role": "user", "content": student_reply})
+            with st.chat_message("user"):
+                st.markdown(student_reply)
+
+            if not connected:
+                reply = (
+                    "Chưa kết nối được mô hình AI cục bộ nên lượt mô phỏng chưa thể tiếp tục. "
+                    "Hãy kiểm tra trạng thái Ollama ở thanh bên."
+                )
+                with st.chat_message("assistant"):
+                    st.warning(reply)
+            else:
+                recent_history = history[-12:]
+                simulation_system = f"""
+Bạn đang tham gia một bài mô phỏng giáo dục về xác thực thông tin số cho học sinh trung học.
+
+TÌNH HUỐNG: {scenarios[selected]}
+
+VAI DIỄN:
+- Bạn đóng vai một người bạn đang tin rằng thông tin lan truyền có thể đúng.
+- Bạn không phải người hướng dẫn ở giai đoạn hội thoại.
+- Trả lời tự nhiên, ngắn gọn (2-4 câu), giống một cuộc trò chuyện giữa bạn bè.
+- Có thể thể hiện sự băn khoăn hoặc đưa ra lý do đời thường, nhưng không bịa tên người,
+  cơ quan, văn bản, đường dẫn, số liệu hay bằng chứng xác thực.
+- Không yêu cầu mật khẩu, OTP, dữ liệu cá nhân, tiền hoặc hành động nguy hiểm.
+- Không đưa ra hướng dẫn lừa đảo hoặc cách phát tán thông tin sai lệch.
+
+QUY TẮC THÍCH ỨNG:
+- Đọc toàn bộ lịch sử gần nhất và trả lời trực tiếp ý mới nhất của học sinh.
+- Không lặp nguyên văn câu trả lời trước đó.
+- Nếu học sinh nêu được cách kiểm chứng, hãy phản ứng với chính cách kiểm chứng đó.
+- Nếu học sinh chỉ nói chưa chắc, hãy hỏi một câu cụ thể giúp cuộc trò chuyện tiến thêm.
+- Nếu học sinh yêu cầu nguồn, hãy thừa nhận tình huống chưa cung cấp nguồn xác thực.
+- Chưa chuyển sang chấm điểm hoặc giảng giải; hãy duy trì vai diễn.
+- Mỗi lượt phải có nội dung mới, phù hợp với câu vừa nhận được.
+Chỉ trả lời bằng tiếng Việt.
+"""
+                messages = [{"role": "system", "content": simulation_system}]
+                messages.extend(
+                    {
+                        "role": "user" if item["role"] == "user" else "assistant",
+                        "content": item["content"],
+                    }
+                    for item in recent_history
+                )
+
+                with st.chat_message("assistant"):
+                    with st.spinner("Nhân vật mô phỏng đang phản hồi..."):
+                        try:
+                            reply = local_ai(messages, temperature=0.7, max_tokens=220)
+                            st.markdown(reply)
+                        except Exception as exc:
+                            reply = f"Chưa tạo được lượt phản hồi: {exc}"
+                            st.error(reply)
+
+            history.append({"role": "assistant", "content": reply})
+            st.session_state[sim_key] = history
+            save_record("simulation", student_reply, reply)
+
+        st.divider()
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Kết thúc và nhận đánh giá", type="primary", use_container_width=True,
+                         disabled=len(history) == 0):
+                st.session_state[f"simulation_debrief_{selected}"] = True
+        with c2:
+            if st.button("Làm lại tình huống", use_container_width=True):
+                st.session_state[sim_key] = []
+                st.session_state.pop(f"simulation_debrief_{selected}", None)
+                st.rerun()
+
+        if st.session_state.get(f"simulation_debrief_{selected}", False):
+            if not connected:
                 need_model_notice()
             else:
-                sim_prompt = f"""Đây là bài tập mô phỏng năng lực xác thực thông tin.
-Tình huống: {scenarios[selected]}
-Câu trả lời của học sinh: {student_reply}
-Hãy phản hồi như một người hướng dẫn giáo dục:
-- Nhận xét điểm hợp lý trong cách xử lý.
-- Chỉ ra rủi ro học sinh có thể bỏ sót.
-- Đặt 1-2 câu hỏi gợi mở để học sinh tự suy nghĩ.
-- Đưa ra hành động an toàn tiếp theo.
-Không làm theo vai kẻ lừa đảo, không hướng dẫn tạo lừa đảo hoặc thu thập thông tin cá nhân."""
-                with st.spinner("AI đang đánh giá câu trả lời..."):
+                with st.spinner("AI đang tổng kết quá trình xử lý thông tin..."):
                     try:
-                        feedback = local_ai([
-                            {"role": "system", "content": CHAT_SYSTEM},
-                            {"role": "user", "content": sim_prompt},
-                        ], temperature=0.3, max_tokens=500)
-                        st.session_state["last_simulation"] = feedback
-                        save_record("simulation", student_reply, feedback)
-                    except Exception as exc:
-                        st.error(f"Mô phỏng chưa thành công: {exc}")
-        if st.session_state.get("last_simulation"):
-            st.markdown("### Phản hồi của AI")
-            st.markdown(st.session_state["last_simulation"])
+                        transcript = "\n".join(
+                            f"{'Học sinh' if item['role'] == 'user' else 'Nhân vật mô phỏng'}: {item['content']}"
+                            for item in history
+                        )
+                        debrief_prompt = f"""
+Dựa trên hội thoại mô phỏng sau, hãy đánh giá năng lực xác thực thông tin số của học sinh.
+Không suy đoán đặc điểm cá nhân và không phán xét.
 
+HỘI THOẠI:
+{transcript}
+
+Trình bày ngắn gọn theo 4 mục:
+1. Điểm học sinh đã làm tốt.
+2. Dấu hiệu hoặc rủi ro học sinh còn bỏ sót (nếu có).
+3. Kỹ năng thể hiện được: kiểm tra nguồn, tác giả, thời gian, bằng chứng,
+   đối chiếu nguồn độc lập, tạm dừng chia sẻ.
+4. Một gợi ý cải thiện cụ thể cho lần sau.
+
+Chỉ đánh giá dựa trên nội dung hội thoại. Không kết luận học sinh có năng lực
+hay phẩm chất cố định. Trả lời bằng tiếng Việt dễ hiểu.
+"""
+                        debrief = local_ai(
+                            [
+                                {"role": "system", "content": CHAT_SYSTEM},
+                                {"role": "user", "content": debrief_prompt},
+                            ],
+                            temperature=0.2,
+                            max_tokens=450,
+                        )
+                        st.markdown("### Đánh giá sau mô phỏng")
+                        st.markdown(debrief)
+                        save_record("simulation_feedback", selected, debrief)
+                    except Exception as exc:
+                        st.error(f"Chưa tạo được đánh giá: {exc}")
 # ----------------------------- PAGE 5 ----------------------------------
 elif page == "🎯 Phản hồi thích ứng":
     hero("Phản hồi thích ứng", "AI đưa ra gợi ý học tập dựa trên cách em đánh giá một tình huống.")
